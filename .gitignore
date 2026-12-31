@@ -1,6 +1,7 @@
-.claude/
 .idea/
 __pycache__/
 experiments/
 results/
 results_diffpure_cache/
+/data/
+/.venv/

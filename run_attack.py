@@ -57,6 +57,10 @@ def parse_args():
     ap.add_argument('--entropy_lambda', type=float, default=1.0,
                     help='[--method anticon_entropy] weight on the entropy (push-to-uniform) term')
     ap.add_argument('--eps', type=float, default=0.07)
+    ap.add_argument('--run_tag', default='',
+                    help='suffix for the output dir (attack_<method><run_tag>), e.g. _eps8 / _seed1, '
+                         'so extra runs never overwrite the main generator')
+    ap.add_argument('--seed', type=int, default=None, help='torch/numpy seed (None = unseeded)')
     ap.add_argument('--epochs', type=int, default=10)
     ap.add_argument('--batch_size', type=int, default=128)
     ap.add_argument('--train_samples', type=int, default=0, help='0 = full train set')
@@ -108,16 +112,16 @@ def build_victim(args):
     if args.model == 'tac':
         from utils.paths import attack_dir  # project-local (TAC on sys.path)
         victim = TACVictim(args.dataset or 'CIFAR-10')
-        return victim, attack_dir(victim.dataset, args.method)
+        return victim, attack_dir(victim.dataset, args.method + getattr(args, 'run_tag', ''))
     if args.model == 'sic':
         from utils.paths import attack_dir  # project-local (SIC on sys.path)
         config_exp = SIC_CONFIG.get(args.dataset, args.config_exp)
         victim = SICVictim(args.config_env, config_exp, args.checkpoint,
                            topk=args.topk, head_index=args.head)
-        return victim, attack_dir(victim.dataset, args.method)
+        return victim, attack_dir(victim.dataset, args.method + getattr(args, 'run_tag', ''))
     # cpp: no project-local utils.paths -> shared results/cpp/<dataset>/attack_<method>
     victim = CPPVictim(args.dataset or 'CIFAR-10')
-    adir = os.path.join(REPO, 'results', 'cpp', victim.dataset, 'attack_%s' % args.method)
+    adir = os.path.join(REPO, 'results', 'cpp', victim.dataset, 'attack_%s' % (args.method + getattr(args, 'run_tag', '')))
     os.makedirs(adir, exist_ok=True)
     return victim, adir
 
@@ -185,6 +189,9 @@ def main():
     import torch.nn.functional as F
     from attack.gan_attack import GANAttack
 
+    if args.seed is not None:
+        import random, numpy, torch
+        random.seed(args.seed); numpy.random.seed(args.seed); torch.manual_seed(args.seed)
     victim, adir = build_victim(args)
 
     # tee all stdout (training progress + final report) into the attack output dir.

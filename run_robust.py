@@ -75,17 +75,18 @@ CLASS_NAMES = {
 
 def parse_args():
     ap = argparse.ArgumentParser(description='Robust-clustering defense driver (dump/purify/score)')
-    ap.add_argument('--stage', default='score', choices=['score', 'dump', 'purify'],
-                    help="score (default, robustdc) | dump clean/adv images (robustdc) | "
+    ap.add_argument('--stage', default='score', choices=['score', 'dump', 'purify', 'pipeline'],
+                    help="pipeline (detect -> selective DiffPure -> OT) | score (default, robustdc) | dump clean/adv images (robustdc) | "
                          "DiffPure the dumped images (torch2.5/diffusers, victim-free)")
     ap.add_argument('--model', required=True, choices=['tac', 'sic', 'cpp'])
-    ap.add_argument('--method', default='anticon',
+    ap.add_argument('--method', default='anticon_entropy',
                     choices=['repr', 'anticon', 'entropy', 'anticon_entropy'],
                     help='which trained generator to defend against (results/<ds>/attack_<method>/netG.pth)')
     ap.add_argument('--dataset', default=None,
                     help='CIFAR-10 / STL-10 / ImageNet-10 / ImageNet-Dogs / Tiny-ImageNet-200')
     ap.add_argument('--eps', type=float, default=0.07)
-    ap.add_argument('--batch_size', type=int, default=256)
+    ap.add_argument('--run_tag', default='', help='generator dir suffix (see run_attack.py --run_tag)')
+    ap.add_argument('--batch_size', type=int)
     ap.add_argument('--subset', type=int, default=0,
                     help='evaluate on a fixed seed-0 subset of N test images (0=full). Defense is '
                          'eval-only, so a subset (e.g. 1000) cuts DiffPure cost on big test sets '
@@ -105,7 +106,7 @@ def parse_args():
     ap.add_argument('--diffpure_steps', type=int, default=None)
     ap.add_argument('--diffpure_sampler', default='ddpm', choices=['ddpm', 'ddim'])
     ap.add_argument('--diffpure_res', type=int, default=None)
-    ap.add_argument('--diffpure_max_bs', type=int, default=16)
+    ap.add_argument('--diffpure_max_bs', type=int)
     # [sic] config plumbing (mirrors run_attack.py)
     ap.add_argument('--config_env', default='configs/env.yml')
     ap.add_argument('--config_exp', default='configs/clustering/imagenet_10.yml')
@@ -128,7 +129,12 @@ def parse_args():
                          "'classname' (true class names -> CLIP text encoder, ORACLE upper bound)")
     ap.add_argument('--ot_eps', type=float, default=0.05, help='entropic OT temperature')
     ap.add_argument('--ot_iters', type=int, default=200)
-    return ap.parse_args()
+    args = ap.parse_args()
+    if args.batch_size is None:
+        args.batch_size = 16 if args.stage == 'pipeline' else 256
+    if args.diffpure_max_bs is None:
+        args.diffpure_max_bs = 4 if args.stage == 'pipeline' else 16
+    return args
 
 
 def _auroc(pos, neg):
@@ -149,7 +155,7 @@ def cache_dir(args, make=True):
     else:
         cfg = SIC_CONFIG.get(args.dataset, args.config_exp)
         ds = os.path.splitext(os.path.basename(cfg))[0]
-    d = os.path.join(args.cache_root, '%s_%s_%s' % (args.model, ds, args.method))
+    d = os.path.join(args.cache_root, '%s_%s_%s' % (args.model, ds, args.method + args.run_tag))
     if make:
         os.makedirs(d, exist_ok=True)
     return d
@@ -233,7 +239,7 @@ class RobustVictim:
         anchors SIC too (located by the TAC-style ``--dataset`` name regardless of victim)."""
         import torch
         import torch.nn.functional as F
-        d = os.path.join(REPO, 'results', 'tac', self.args.dataset or '', 'tac')
+        d = os.path.join(REPO, 'results', os.environ.get('TAC_VARIANT', 'tac'), self.args.dataset or '', 'tac')
         p = os.path.join(d, 'retrieved_nouns_embedding.npy')
         tr = os.path.join(d, 'image_embedding_train.npy')
         if not (os.path.exists(p) and os.path.exists(tr)):
@@ -244,6 +250,10 @@ class RobustVictim:
         V = np.load(tr).astype(np.float32)                 # RAW CLIP train image embeddings
         if Tn.shape[0] != V.shape[0]:
             print('[text-prototypes] text/image row mismatch -> xmodal_ot disabled'); return
+        if self.args.stage == 'pipeline':
+            from attack.defense import TailLeverageDetector
+            self.detector = TailLeverageDetector(self.num_clusters).fit(
+                F.normalize(torch.from_numpy(V), dim=1), fpr=self.args.detect_fpr)
         Vt = torch.from_numpy(V).cuda()
         feats = F.normalize(Vt, dim=1) if self.args.model == 'tac' else Vt
         with torch.no_grad():
@@ -323,6 +333,51 @@ class RobustVictim:
         return Zcp, Scp, Zap, Sap
 
 
+def run_pipeline(rv):
+    """Detect on attacked inputs, purify flagged rows, then solve one dataset-wide OT."""
+    import torch
+    from attack.defense import DiffPure, crossmodal_ot
+
+    args = rv.args
+    if rv.text_centroids is None:
+        raise RuntimeError(f"Missing TAC features. Run python run_tac.py --dataset {args.dataset} --steps 12")
+    victim = rv.victim
+    loader = victim.build_loader(False, args.batch_size, False, subset=args.subset or None)
+    purifier = None
+    features, labels, predictions = [], [], []
+    flagged = 0
+    with torch.no_grad():
+        for x, y in loader:
+            adv = rv.perturb(x.cuda())
+            z = victim.encode(adv).float()
+            predictions.append(victim.probs_from_feat(z).argmax(1).cpu())
+            mask = rv.detector.flag(z)
+            if mask.any():
+                if purifier is None:
+                    cifar = rv.dataset.startswith('CIFAR')
+                    model = ('google/ddpm-cifar10-32' if cifar else
+                             'lukasz-staniszewski/adm-imagenet-256x256-unconditional')
+                    options = dict(res=32) if cifar else dict(
+                        subfolder='unet', scheduler_subfolder='scheduler',
+                        unet_overrides={'time_embedding_type': 'positional'})
+                    purifier = DiffPure.from_pretrained(
+                        args.diffpure_model or model, tstar=100 if cifar else 150,
+                        steps=20, sampler='ddim', max_bs=args.diffpure_max_bs, **options)
+                flagged += int(mask.sum())
+                mask = mask.to(z.device)
+                z[mask] = victim.encode(purifier.purify(adv[mask])).float()
+            features.append(z.cpu())
+            labels.append(np.asarray(y))
+
+        y = np.concatenate(labels)
+        pred, _ = crossmodal_ot(torch.cat(features), rv.text_centroids,
+                               eps=args.ot_eps, iters=args.ot_iters)
+        print(f'Detected and purified: {flagged}/{len(y)}')
+        for name, output in [('ADV', torch.cat(predictions)), ('DEFENDED', pred)]:
+            acc, nmi, ari = victim.metrics_of(y, output.numpy())
+            print(f'{name}: ACC={acc:.2f} NMI={nmi:.2f} ARI={ari:.2f}')
+
+
 def main():
     args = parse_args()
     if args.stage == 'purify':          # victim-free, torch2.5/diffusers env
@@ -336,6 +391,8 @@ def main():
 
     import torch  # noqa: F401  (ensures CUDA context before victim build)
     rv = RobustVictim(args)
+    if args.stage == "pipeline":
+        return run_pipeline(rv)
     if args.stage == 'dump':            # save clean/adv images for a later purify
         rv.dump_images()
         return

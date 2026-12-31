@@ -1,128 +1,65 @@
-# RobustDC — Adversarial Attacks and Defenses for CLIP-based Deep Clustering
+# Detect, Purify, Correct: Robust Deep Clustering Against Separability Attacks
 
-Two-phase study on CLIP-based deep clustering:
+## 1. Overview
 
-1. **Attack (Phase 1)** — a shared AdvGAN generator learns a minimal image perturbation that flips the *final* cluster assignment of a frozen victim, dropping ACC/NMI/ARI.
-2. **Defense (Phase 2)** — retrain-free robustness for the clustering setting: DiffPure purification, a tail-leverage detector, and the main contribution — a **set-level cross-modal Optimal-Transport (OT) consensus** that transports attacked features onto clean CLIP text prototypes.
+### Abstract
 
-Three victims share one attack/defense harness, selected with `--model {tac,sic,cpp}`:
+Externally guided deep clustering attains near-supervised accuracy by matching images against text in a frozen vision–language embedding space, yet this accuracy rests on two fragile properties: representation discriminability and cluster separability. We show that attacks targeting both properties sharply degrade three mainstream methods on all five benchmarks, with perturbations imperceptible to the human eye. Existing robust clustering methods barely improve over no defense, because their robustness mechanisms depend on a sample's neighborhood, which is exactly what the attack corrupts. Our key observation is a modality asymmetry in the attack, which can only perturb the images and never touches the text, so the text prototypes, together with the feature subspace established during training, remain clean. Anchoring on these, we propose RobustDC, a three-stage detect–purify–correct defense requiring neither labels nor attack examples, which first detects tampered inputs by their energy outside the clean subspace, then denoises them, and finally rectifies the remaining erroneous assignments by re-aligning samples with the clean text prototypes through cross-modal optimal transport. Across fifteen configurations, RobustDC consistently provides the most robust defense, improving the accuracy of attacked ImageNet-10 from 51.0% to 93.3%.
 
-| Victim | Method | Backbone |
-|--------|--------|----------|
-| **TAC** | Text-Aided Clustering (noun retrieval + cluster head) | CLIP ViT-B/32 |
-| **SIC** | Semantic Invariance Clustering (kNN graph + head) | CLIP ViT-B/32 |
-| **CPP** | Rate-reduction (MCR²/MLC) clustering | CLIP ViT-B/32 |
+### Main results
 
-## Repository layout
+Clustering accuracy (ACC, %) reported in the paper. The defended setting applies DiffPure to all attacked images before cross-modal OT.
 
-```
-run_tac.py / run_sic.py / run_cpp.py   # train each victim (attack-free)
-run_attack.py                          # unified AdvGAN attack on any victim
-run_robust.py                          # defense driver: score / dump / purify
-attack/                                # shared attack + victims + defenses
-TAC/  SIC/  CPP/                        # per-victim source + configs
-experiments/                           # baseline ports (RUC/ALRDC/CDC), tables, figures
-data/                                  # raw datasets + WordNetNouns.csv (shared)
-results/{tac,sic,cpp}/                 # per-victim artifacts (netG.pth, logs, features)
-AAAI/                                  # paper source
-environment.yml / requirements.txt     # conda / pip environment
-```
+| Model | Setting | CIFAR-10 | CIFAR-20 | STL-10 | ImageNet-10 | ImageNet-Dogs |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| TAC | Clean | 91.7 | 58.5 | 98.3 | 99.5 | 84.0 |
+| TAC | Attacked | 16.9 | 11.6 | 36.4 | 51.0 | 25.2 |
+| TAC | **Defended** | **82.5** | **43.1** | **80.1** | **93.3** | **58.0** |
+| SIC | Clean | 71.4 | 48.5 | 85.9 | 99.7 | 53.3 |
+| SIC | Attacked | 16.1 | 9.6 | 38.4 | 63.7 | 13.0 |
+| SIC | **Defended** | **69.1** | **39.2** | **69.8** | **91.8** | **41.0** |
+| CPP | Clean | 80.4 | 44.6 | 93.8 | 98.2 | 33.4 |
+| CPP | Attacked | 13.3 | 10.4 | 31.2 | 43.2 | 10.8 |
+| CPP | **Defended** | **73.2** | **35.6** | **76.2** | **93.2** | **31.5** |
 
-Datasets live in `data/` (shared across victims): `CIFAR-10`, `CIFAR-20`, `STL-10`, `ImageNet-10`, `ImageNet-Dogs`, `Tiny-ImageNet-200`, plus `WordNetNouns.csv` for TAC noun retrieval.
+## 2. Running RobustDC
 
-## Environment
+### Environment
 
-A **single** env — **`robustdc`** (Python 3.10, PyTorch 2.0.1 + CUDA 11.8) — runs everything, including DiffPure. No second environment is needed.
+Use [uv](https://docs.astral.sh/uv/) on Linux with an NVIDIA GPU and a CUDA 11.8-compatible driver.
 
 ```bash
-# Option A — conda (recommended)
-conda env create -f environment.yml
-conda activate robustdc
-
-# Option B — pip into a fresh Python 3.10 env
-pip install -r requirements.txt
+git clone https://github.com/LouisDong95/RobustDC.git
+cd RobustDC
+uv venv --python 3.10
+source .venv/bin/activate
+uv pip install --torch-backend cu118 -r requirements.txt
 ```
 
-Notes:
-- The PyTorch wheels are CUDA-11.8 builds (`torch==2.0.1+cu118`). If pip cannot resolve them, add the index:
-  `pip install torch==2.0.1+cu118 torchvision==0.15.2+cu118 --index-url https://download.pytorch.org/whl/cu118`
-- CLIP is installed from source (OpenAI git ref), already pinned in both files.
-- DiffPure uses `diffusers==0.30.0` — the newest release that coexists with the victim stack (transformers 4.31, huggingface_hub 0.36) on torch 2.0. Newer diffusers eagerly import `bitsandbytes`/`peft` (neither used here), so those are intentionally not installed.
-
-## Usage
-
-Run everything from the repo root. `--gpu` selects the CUDA device.
-
-### 1. Train the victim (attack-free)
+### Pretrained models
 
 ```bash
-python run_tac.py  --dataset ImageNet-10                 # full TAC pipeline (steps 1→2→3)
-python run_tac.py  --dataset ImageNet-10 --steps 23      # re-run only step2+step3
+# CLIP ViT-B/32
+python -c "import clip; clip.load('ViT-B/32', device='cpu')"
 
-python run_sic.py  --dataset ImageNet-10                 # SIC: knn → sic head
-python run_sic.py  --dataset ImageNet-10 --steps s       # re-train head, reuse kNN
+# DiffPure for ImageNet-10, ImageNet-Dogs and STL-10
+python -c "from huggingface_hub import snapshot_download; snapshot_download('lukasz-staniszewski/adm-imagenet-256x256-unconditional', allow_patterns=['unet/*', 'scheduler/*'])"
 
-python run_cpp.py  --dataset ImageNet-10                 # CPP: train ViT-B/32 + distill
+# DiffPure for CIFAR-10 and CIFAR-20 only
+python -c "from huggingface_hub import snapshot_download; snapshot_download('google/ddpm-cifar10-32')"
 ```
 
-### 2. Attack (Phase 1)
+### Run experiments
 
-Trains an AdvGAN generator against the built victim; writes `netG.pth` + `run.log` to `results/<model>/<dataset>/attack_<method>/`.
-
-```bash
-python run_attack.py --model tac --dataset ImageNet-10 --method anticon --entropy_lambda 2.0
-python run_attack.py --model sic --dataset ImageNet-10 --method anticon --entropy_lambda 1.0
-python run_attack.py --model cpp --dataset ImageNet-10 --method anticon
-
-# evaluate an already-trained generator (no training), fixed-head read-out:
-python run_attack.py --model tac --dataset ImageNet-10 --method anticon --eval_only
-
-# honest transductive metric: re-cluster attacked features with K-means + Hungarian
-python run_attack.py --model tac --dataset ImageNet-10 --method anticon --eval_only --recompute
-```
-
-Key flags: `--eps 0.07` (L∞ budget), `--epochs 10`, `--batch_size 128`, `--method {anticon,anticon_entropy,repr,...}`.
-
-### 3. Defense (Phase 2)
-
-`run_robust.py --stage score` (default) computes clean/adv features on the fly and reports each defense level.
+**TAC on ImageNet-10** requires `data/ImageNet-10/` and `data/WordNetNouns.csv`. The pipeline purifies only flagged images, so results may differ from the table.
 
 ```bash
-# cross-modal OT consensus (main defense) — no DiffPure cache needed:
-python run_robust.py --model sic --dataset ImageNet-10 --method anticon --xmodal_ot
-python run_robust.py --model tac --dataset ImageNet-10 --method anticon --xmodal_ot
+# 1. Train TAC
+python run_tac.py --dataset ImageNet-10
 
-# tail-leverage detector (detection rate + gated purification):
-python run_robust.py --model tac --dataset ImageNet-10 --method anticon --detect
-```
+# 2. Train the attack generator
+python run_attack.py --model tac --dataset ImageNet-10
 
-DiffPure (one-off image cache under `results_diffpure_cache/`), then score — all in `robustdc`:
-
-```bash
-python run_robust.py --stage dump   --model tac --dataset ImageNet-10 --method anticon
-python run_robust.py --stage purify --model tac --dataset ImageNet-10 --method anticon \
-      --diffpure_model lukasz-staniszewski/adm-imagenet-256x256-unconditional \
-      --diffpure_subfolder unet --diffpure_sched_subfolder scheduler \
-      --diffpure_time_embedding positional --diffpure_tag adm_t150_ddim20 \
-      --diffpure_tstar 150 --diffpure_sampler ddim --diffpure_steps 20 --diffpure_max_bs 8
-python run_robust.py --model tac --dataset ImageNet-10 --method anticon \
-      --diffpure_tag adm_t150_ddim20 --detect --xmodal_ot
-```
-
-### 4. Baselines / tables
-
-Robust-clustering baselines (RUC, ALRDC, CDC) are retrain-free reimplementations under `experiments/`, evaluated through the victim head:
-
-```bash
-python experiments/eval_head_defenses.py   # baseline / RUC / ALRDC / CDC / OT / Purify(+OT)
-python experiments/make_tables.py          # paper tables
-```
-
-## Typical end-to-end
-
-```bash
-conda activate robustdc
-python run_tac.py    --dataset ImageNet-10                       # 1. victim
-python run_attack.py --model tac --dataset ImageNet-10 --method anticon   # 2. attack
-python run_robust.py --model tac --dataset ImageNet-10 --method anticon --xmodal_ot  # 3. defend
+# 3. Detect, selectively purify, and correct with OT
+python run_robust.py --model tac --dataset ImageNet-10 --stage pipeline
 ```

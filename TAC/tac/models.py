@@ -1,3 +1,4 @@
+import os
 import clip
 import torch
 from torch import nn
@@ -8,6 +9,12 @@ class CLIPModel(nn.Module):
     def __init__(self, model_name="ViT-B/32"):
         super().__init__()
         self.clip, self.preprocess = clip.load(model_name, device="cuda")
+        # Optional robust vision tower (FARE / TeCoA ViT-B/32, OpenAI-format visual state
+        # dict) -- used only for the robust-encoder baseline; text tower stays standard.
+        rc = os.environ.get("ROBUST_CLIP")
+        if rc:
+            self.clip.visual.load_state_dict(torch.load(rc, map_location="cpu"))
+            print("[CLIPModel] loaded robust vision encoder %s" % rc)
 
     @property
     def dtype(self):

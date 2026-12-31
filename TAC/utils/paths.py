@@ -8,9 +8,10 @@ DATA_DIR = os.path.join(_REPO, "data")
 # All generated artifacts (embeddings, indices, clustering results) live in the shared
 # top-level results tree ``<repo>/results/tac`` (moved out of TAC/ so results/{tac,sic,cpp}
 # sit side by side). Absolute -> resolves regardless of CWD.
-RESULTS_DIR = os.path.join(_REPO, "results", "tac")
-# Dataset-independent noun (text space) embeddings.
-NOUNS_DIR = os.path.join(RESULTS_DIR, "nouns")
+RESULTS_DIR = os.path.join(_REPO, "results", os.environ.get("TAC_VARIANT", "tac"))
+# Dataset-independent noun (text space) embeddings. The text encoder is never swapped,
+# so robust-encoder variants (TAC_VARIANT) share the standard noun embeddings.
+NOUNS_DIR = os.path.join(_REPO, "results", "tac", "nouns")
 
 
 def result_dir(dataset):
